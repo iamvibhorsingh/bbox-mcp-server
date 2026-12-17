@@ -6,9 +6,6 @@ import {
     CallToolRequestSchema,
     ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import {
-    StdioServerTransport
-} from "@modelcontextprotocol/sdk/server/stdio.js";
 
 import * as h3 from "h3-js";
 import proj4 from "proj4";
@@ -28,9 +25,15 @@ import { compressors } from "hyparquet-compressors";
 
 const SERVER_NAME = "bbox-mcp-server";
 const SERVER_VERSION = pkg.version;
+const IS_WORKERS_RUNTIME =
+    typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers";
+
+function getEnv(name: string): string | undefined {
+    return typeof process !== "undefined" ? process.env?.[name] : undefined;
+}
 
 function parsePositiveIntEnv(envName: string, defaultValue: number): number {
-    const raw = process.env[envName];
+    const raw = getEnv(envName);
     if (!raw) return defaultValue;
     const v = parseInt(raw, 10);
     if (!Number.isFinite(v) || v <= 0) {
@@ -42,7 +45,7 @@ function parsePositiveIntEnv(envName: string, defaultValue: number): number {
 
 const MAX_H3_CELLS = parsePositiveIntEnv("MAX_H3_CELLS", 50000);
 const MAX_OVERTURE_ROW_GROUPS = parsePositiveIntEnv("OVERTURE_MAX_ROW_GROUPS", 40);
-const MAPBOX_ACCESS_TOKEN = process.env.MAPBOX_ACCESS_TOKEN;
+const MAPBOX_ACCESS_TOKEN = getEnv("MAPBOX_ACCESS_TOKEN");
 const MAX_INPUT_LENGTH = 1_000_000; // 1 MB input size guard
 const FETCH_TIMEOUT_MS = 10_000;    // 10 second timeout for external API calls
 
@@ -62,31 +65,21 @@ function log(level: 'info' | 'warn' | 'error', message: string, data?: Record<st
     console.error(JSON.stringify(entry));
 }
 
-const server = new Server(
-    {
-        name: SERVER_NAME,
-        version: SERVER_VERSION,
-    },
-    {
-        capabilities: {
-            tools: {},
-        },
-    }
-);
+// Lazy Proj4 registration from bundled proj4defs.json (avoids parsing 3,900+ defs on cold start)
+const BUNDLED_PROJ4_DEFS = proj4defs as Record<string, string[]>;
 
-// Initialize Proj4 Data once
-function initProj4() {
-    const defs = proj4defs as Record<string, string[]>;
-    let count = 0;
-    for (const [code, def] of Object.entries(defs)) {
-        if (def.length >= 2 && def[1]) {
-            proj4.defs(`EPSG:${code}`, def[1]);
-            count++;
-        }
+function registerBundledProjection(epsg: string): boolean {
+    const epsgKey = `EPSG:${epsg}`;
+    if (proj4.defs(epsgKey)) {
+        return true;
     }
-    log('info', `Loaded ${count} EPSG projection definitions from bundled proj4defs.json`);
+    const def = BUNDLED_PROJ4_DEFS[epsg];
+    if (def && def.length >= 2 && def[1]) {
+        proj4.defs(epsgKey, def[1]);
+        return true;
+    }
+    return false;
 }
-initProj4();
 
 interface BBox {
     lat1: number;
@@ -426,7 +419,7 @@ function projectBounds(bbox: BBox, epsg: string): { xmin: number, ymin: number, 
     }
 
     const epsgKey = `EPSG:${epsg}`;
-    if (!proj4.defs(epsgKey)) {
+    if (!registerBundledProjection(epsg)) {
         throw new Error(`Unknown EPSG code: ${epsg}. Make sure it exists in proj4defs.`);
     }
 
@@ -472,8 +465,8 @@ async function ensureProjection(epsg: string): Promise<void> {
         throw new Error(`Unknown EPSG code: ${epsg || '(empty)'}. EPSG code must be numeric.`);
     }
     const epsgKey = `EPSG:${epsg}`;
-    if (proj4.defs(epsgKey)) {
-        return; // Already loaded
+    if (registerBundledProjection(epsg)) {
+        return; // Already loaded or registered from bundled proj4defs.json
     }
 
     log('info', `EPSG:${epsg} not in bundled defs, fetching from epsg.io`);
@@ -1461,23 +1454,20 @@ const OSM_ATTRIBUTION = "© OpenStreetMap contributors (ODbL - https://www.opens
 const APP_USER_AGENT = process.env.OSM_USER_AGENT || `${SERVER_NAME}/${SERVER_VERSION} (https://github.com/iamvibhorsingh/bbox-mcp-server)`;
 
 /**
- * Creates a concurrency-safe rate limiter using a serialized promise queue.
- * Concurrent callers are strictly spaced by at least `minIntervalMs`.
+ * Creates a concurrency-safe rate limiter using atomic slot reservation.
+ * Concurrent callers are spaced by at least `minIntervalMs` without sharing
+ * cross-request Promise objects (safe for Cloudflare Workers isolate I/O rules).
  */
 function createRateLimiter(minIntervalMs: number): () => Promise<void> {
     let nextAllowedTime = 0;
-    let queue: Promise<void> = Promise.resolve();
-    return () => {
-        const run = queue.then(async () => {
-            const now = Date.now();
-            const waitMs = Math.max(0, nextAllowedTime - now);
-            nextAllowedTime = Math.max(now, nextAllowedTime) + minIntervalMs;
-            if (waitMs > 0) {
-                await new Promise(resolve => setTimeout(resolve, waitMs));
-            }
-        });
-        queue = run.catch(() => {});
-        return run;
+    return async () => {
+        const now = Date.now();
+        const scheduledAt = Math.max(now, nextAllowedTime);
+        nextAllowedTime = scheduledAt + minIntervalMs;
+        const waitMs = scheduledAt - now;
+        if (waitMs > 0) {
+            await new Promise(resolve => setTimeout(resolve, waitMs));
+        }
     };
 }
 
@@ -2369,6 +2359,10 @@ async function executeOverpassQuery(overpassQuery: string, timeoutSec: number): 
         };
     }
 
+    if (IS_WORKERS_RUNTIME) {
+        return executeOverpassQueryUncached(overpassQuery, timeoutSec);
+    }
+
     const existingInflight = OVERPASS_INFLIGHT.get(overpassQuery);
     if (existingInflight) {
         log('info', 'Joining in-flight Overpass query');
@@ -3049,10 +3043,12 @@ async function getOvertureCatalog(stacUrl: string = OVERTURE_STAC_URL): Promise<
     if (cached) {
         return { release: cached.release, releaseCatalogUrl: cached.releaseCatalogUrl, cached: true };
     }
-    const inflight = overtureCatalogInflight.get(stacUrl);
-    if (inflight) {
-        const res = await inflight;
-        return { release: res.release, releaseCatalogUrl: res.releaseCatalogUrl, cached: false };
+    if (!IS_WORKERS_RUNTIME) {
+        const inflight = overtureCatalogInflight.get(stacUrl);
+        if (inflight) {
+            const res = await inflight;
+            return { release: res.release, releaseCatalogUrl: res.releaseCatalogUrl, cached: false };
+        }
     }
 
     const promise = (async (): Promise<OvertureCatalogEntry> => {
@@ -3099,12 +3095,16 @@ async function getOvertureCatalog(stacUrl: string = OVERTURE_STAC_URL): Promise<
         return entry;
     })();
 
-    overtureCatalogInflight.set(stacUrl, promise);
+    if (!IS_WORKERS_RUNTIME) {
+        overtureCatalogInflight.set(stacUrl, promise);
+    }
     try {
         const res = await promise;
         return { release: res.release, releaseCatalogUrl: res.releaseCatalogUrl, cached: false };
     } finally {
-        overtureCatalogInflight.delete(stacUrl);
+        if (!IS_WORKERS_RUNTIME) {
+            overtureCatalogInflight.delete(stacUrl);
+        }
     }
 }
 
@@ -3166,10 +3166,12 @@ async function getOverturePlaceFiles(
     if (cached) {
         return { files: cached.files, cached: true };
     }
-    const inflight = overtureIndexInflight.get(releaseCatalogUrl);
-    if (inflight) {
-        const res = await inflight;
-        return { files: res.files, cached: false };
+    if (!IS_WORKERS_RUNTIME) {
+        const inflight = overtureIndexInflight.get(releaseCatalogUrl);
+        if (inflight) {
+            const res = await inflight;
+            return { files: res.files, cached: false };
+        }
     }
 
     const promise = (async (): Promise<OvertureIndexEntry> => {
@@ -3237,12 +3239,16 @@ async function getOverturePlaceFiles(
         return entry;
     })();
 
-    overtureIndexInflight.set(releaseCatalogUrl, promise);
+    if (!IS_WORKERS_RUNTIME) {
+        overtureIndexInflight.set(releaseCatalogUrl, promise);
+    }
     try {
         const res = await promise;
         return { files: res.files, cached: false };
     } finally {
-        overtureIndexInflight.delete(releaseCatalogUrl);
+        if (!IS_WORKERS_RUNTIME) {
+            overtureIndexInflight.delete(releaseCatalogUrl);
+        }
     }
 }
 
@@ -3268,15 +3274,17 @@ async function openParquetFile(url: string): Promise<{ asyncBuf: AsyncBuffer; me
         return { asyncBuf, metadata: cached.metadata, metaCached: true };
     }
 
-    const inflight = overtureMetaInflight.get(url);
-    if (inflight) {
-        const entry = await inflight;
-        const asyncBuf = await asyncBufferFromUrl({
-            url,
-            byteLength: entry.byteLength,
-            fetch: fetchWithOvertureHeaders,
-        });
-        return { asyncBuf, metadata: entry.metadata, metaCached: false };
+    if (!IS_WORKERS_RUNTIME) {
+        const inflight = overtureMetaInflight.get(url);
+        if (inflight) {
+            const entry = await inflight;
+            const asyncBuf = await asyncBufferFromUrl({
+                url,
+                byteLength: entry.byteLength,
+                fetch: fetchWithOvertureHeaders,
+            });
+            return { asyncBuf, metadata: entry.metadata, metaCached: false };
+        }
     }
 
     const promise = (async (): Promise<OvertureMetaEntry> => {
@@ -3291,7 +3299,9 @@ async function openParquetFile(url: string): Promise<{ asyncBuf: AsyncBuffer; me
         return entry;
     })();
 
-    overtureMetaInflight.set(url, promise);
+    if (!IS_WORKERS_RUNTIME) {
+        overtureMetaInflight.set(url, promise);
+    }
     try {
         const entry = await promise;
         const asyncBuf = await asyncBufferFromUrl({
@@ -3301,7 +3311,9 @@ async function openParquetFile(url: string): Promise<{ asyncBuf: AsyncBuffer; me
         });
         return { asyncBuf, metadata: entry.metadata, metaCached: false };
     } finally {
-        overtureMetaInflight.delete(url);
+        if (!IS_WORKERS_RUNTIME) {
+            overtureMetaInflight.delete(url);
+        }
     }
 }
 
@@ -3792,6 +3804,19 @@ const PROVENANCE_SCHEMA = {
     },
     required: ["provider", "data_timestamp", "cached", "cache_age_ms"]
 };
+
+export function createServer(): Server {
+const server = new Server(
+    {
+        name: SERVER_NAME,
+        version: SERVER_VERSION,
+    },
+    {
+        capabilities: {
+            tools: {},
+        },
+    }
+);
 
 server.setRequestHandler(ListToolsRequestSchema, async () => {
     return {
@@ -7346,11 +7371,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 });
 
+return server;
+}
+
 // ---------------------------------------------------------------------------
-// Server Startup
+// Server Startup (Node.js stdio CLI)
 // ---------------------------------------------------------------------------
 
 async function run() {
+    const { StdioServerTransport } = await import("@modelcontextprotocol/sdk/server/stdio.js");
+    const server = createServer();
     const transport = new StdioServerTransport();
     await server.connect(transport);
     log('info', `Server started`, { version: SERVER_VERSION, max_h3_cells: MAX_H3_CELLS, mapbox_configured: !!MAPBOX_ACCESS_TOKEN });
@@ -7367,7 +7397,10 @@ async function run() {
         process.exit(0);
     });
 }
-run().catch((err) => {
-    log('error', 'Server startup failed', { error: err.message, stack: err.stack });
-    process.exit(1);
-});
+
+if (!IS_WORKERS_RUNTIME && !getEnv("BBOX_DISABLE_STDIO")) {
+    run().catch((err) => {
+        log('error', 'Server startup failed', { error: err.message, stack: err.stack });
+        process.exit(1);
+    });
+}

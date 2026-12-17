@@ -19,6 +19,23 @@ Search OpenStreetMap & Overture Maps Places, convert coordinates, generate H3 gr
 
 ## Quick start
 
+### Option 1: Hosted Remote MCP (no Node.js required)
+
+Connect directly to the hosted Streamable HTTP endpoint at `https://mcp.vibhorsingh.com/mcp`:
+
+```json
+{
+  "mcpServers": {
+    "bbox": {
+      "type": "http",
+      "url": "https://mcp.vibhorsingh.com/mcp"
+    }
+  }
+}
+```
+
+### Option 2: Local via npm (recommended for heavy Overture Places & custom endpoints)
+
 Requires **Node.js 18+**. Add this to your MCP client configuration:
 
 ```json
@@ -43,11 +60,11 @@ Requires **Node.js 18+**. Add this to your MCP client configuration:
 
 Install the bundled MCP server together with the `spatial-intelligence` skill:
 
-- **Antigravity:**
+- **Antigravity** (uses local `npx -y bbox-mcp-server`):
   ```bash
   agy plugin install https://github.com/iamvibhorsingh/bbox-mcp-server
   ```
-- **Claude Code:**
+- **Claude Code** (uses hosted `https://mcp.vibhorsingh.com/mcp`):
   ```bash
   claude plugin marketplace add iamvibhorsingh/bbox-mcp-server
   claude plugin install bbox@bbox

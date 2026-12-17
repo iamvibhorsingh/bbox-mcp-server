@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "bbox": {
+      "type": "http",
+      "url": "https://mcp.vibhorsingh.com/mcp"
+    }
+  }
+}

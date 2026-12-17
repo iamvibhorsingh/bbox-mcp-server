@@ -10,7 +10,7 @@
   "plugins": [
     {
       "name": "bbox",
-      "source": "./",
+      "source": "./plugins/bbox",
       "description": "Spatial intelligence toolkit for AI agents: 12 zero-config tools for bounding boxes, coordinate projection, H3 indexing, Overture Maps Places, OpenStreetMap Overpass queries, routing, elevation, traffic controls, and shareable map verification links.",
       "version": "1.7.1",
       "author": {

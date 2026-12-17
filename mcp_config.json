@@ -2,7 +2,10 @@
   "mcpServers": {
     "bbox": {
       "command": "npx",
-      "args": ["-y", "bbox-mcp-server"]
+      "args": [
+        "-y",
+        "bbox-mcp-server"
+      ]
     }
   }
 }
