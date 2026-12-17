@@ -39,6 +39,20 @@ Requires **Node.js 18+**. Add this to your MCP client configuration:
 | Windsurf | `~/.codeium/windsurf/mcp_config.json` |
 | VS Code (GitHub Copilot) | `.vscode/mcp.json` - use `servers` instead of `mcpServers` |
 
+### Install as a Plugin (Antigravity & Claude Code)
+
+Install the bundled MCP server together with the `spatial-intelligence` skill:
+
+- **Antigravity:**
+  ```bash
+  agy plugin install https://github.com/iamvibhorsingh/bbox-mcp-server
+  ```
+- **Claude Code:**
+  ```bash
+  claude plugin marketplace add iamvibhorsingh/bbox-mcp-server
+  claude plugin install bbox@bbox
+  ```
+
 ## Tools
 
 | Tool | What it does |

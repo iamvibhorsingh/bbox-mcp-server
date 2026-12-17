@@ -1,0 +1,18 @@
+{
+  "name": "bbox",
+  "displayName": "BBox",
+  "version": "1.7.1",
+  "description": "Spatial intelligence toolkit for AI agents: 12 zero-config tools for bounding boxes, coordinate projection, H3 indexing, Overture Maps Places, OpenStreetMap Overpass queries, routing, elevation, traffic controls, and shareable map verification links.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Vibhor Singh",
+    "url": "https://vibhorsingh.com"
+  },
+  "homepage": "https://vibhorsingh.com/boundingbox/",
+  "repository": "https://github.com/iamvibhorsingh/bbox-mcp-server",
+  "suggestedPrompts": [
+    "Find commercial coffee shops near Times Square with confidence scores and map links",
+    "Compare walking and cycling routes from the Eiffel Tower to the Louvre with elevation profiles",
+    "Map Manhattan coffee shop density hotspots as H3 hexagons"
+  ]
+}

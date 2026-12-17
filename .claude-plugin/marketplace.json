@@ -1,0 +1,37 @@
+{
+  "name": "bbox",
+  "owner": {
+    "name": "Vibhor Singh"
+  },
+  "metadata": {
+    "description": "Spatial intelligence toolkit for AI agents — bounding boxes, H3 grids, Overture Places, OSM Overpass, routing, elevation, and shareable map verification links.",
+    "version": "1.7.1"
+  },
+  "plugins": [
+    {
+      "name": "bbox",
+      "source": "./",
+      "description": "Spatial intelligence toolkit for AI agents: 12 zero-config tools for bounding boxes, coordinate projection, H3 indexing, Overture Maps Places, OpenStreetMap Overpass queries, routing, elevation, traffic controls, and shareable map verification links.",
+      "version": "1.7.1",
+      "author": {
+        "name": "Vibhor Singh",
+        "url": "https://vibhorsingh.com"
+      },
+      "homepage": "https://vibhorsingh.com/boundingbox/",
+      "repository": "https://github.com/iamvibhorsingh/bbox-mcp-server",
+      "license": "MIT",
+      "keywords": [
+        "geospatial",
+        "spatial-intelligence",
+        "gis",
+        "bbox",
+        "h3",
+        "openstreetmap",
+        "overture-maps",
+        "routing",
+        "elevation",
+        "mcp"
+      ]
+    }
+  ]
+}
