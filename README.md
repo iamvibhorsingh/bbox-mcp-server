@@ -149,4 +149,4 @@ Data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright) an
 - [Photon's public endpoint](https://github.com/komoot/photon#demo-server) is a demo service without availability guarantees.
 - [Open-Meteo's free API](https://open-meteo.com/en/terms) is for non-commercial use. Elevation grids return sample statistics, not guaranteed terrain-wide extrema or slopes.
 
-[MIT License](./LICENSE)
+[Privacy Policy](https://mcp.vibhorsingh.com/privacy) · [MIT License](./LICENSE)

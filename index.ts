@@ -4274,7 +4274,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
             {
                 name: "calculate_route",
-                description: "Calculate real-world travel distance, duration, turn-by-turn summary (with maneuver coordinates), GeoJSON route geometry, and route bounding box between two locations or coordinate pairs using OpenStreetMap routing (FOSSGIS / OSRM, or configurable OSRM_API_URL). Supports optional intermediate 'waypoints' and requesting 'alternatives' (up to 3 OSRM routes for side-by-side comparison with check_traffic_controls).",
+                description: "Calculate real-world travel distance, duration, turn-by-turn summary (with maneuver coordinates), GeoJSON route geometry, and route bounding box between two locations or coordinate pairs using OpenStreetMap routing (FOSSGIS / OSRM, or configurable OSRM_API_URL). Supports optional intermediate 'waypoints' and requesting 'alternatives' (up to 3 OSRM routes for side-by-side comparison).",
                 annotations: {
                     title: "Calculate Route Distance, Duration & Geometry",
                     readOnlyHint: true,
@@ -4420,7 +4420,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                         },
                         route_geometry: {
                             type: "object",
-                            description: "GeoJSON LineString ({ type: 'LineString', coordinates: [[lng, lat], ...] }) from calculate_route to sample an elevation profile along.",
+                            description: "GeoJSON LineString ({ type: 'LineString', coordinates: [[lng, lat], ...] }) representing a route path to sample an elevation profile along.",
                             properties: {
                                 type: { type: "string" },
                                 coordinates: {
@@ -4636,7 +4636,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
             {
                 name: "check_traffic_controls",
-                description: "Check OpenStreetMap for traffic signals (traffic lights) and stop signs at a junction, within a radius of a coordinate/place, across a bounding box/area, or along a route corridor. Returns explicit booleans (has_traffic_signal, has_stop_sign), junction classification (control_type: 'traffic_signals' | 'stop_sign' | 'both' | 'none'), separate counts, exact coordinates, and a shareable verification map.\n\nMODES:\n- Junction / Coordinate: pass a point in 'bbox' (e.g. '40.7580,-73.9855') with optional 'radius_meters' (defaults to 35m).\n- Bounding box / Area: pass a bbox or 'location' (without 'radius_meters') to count or list all traffic signals and stop signs inside.\n- Route corridor (by endpoints): pass 'origin' and 'destination' (plus optional 'profile': driving/walking/cycling) to route via OSRM and inspect traffic controls along the route in one call.\n- Route corridor (by geometry): pass 'route_geometry' (the GeoJSON LineString from calculate_route) with optional 'radius_meters' (defaults to 20m) to evaluate traffic signals and stop signs along a route in travel order.",
+                description: "Check OpenStreetMap for traffic signals (traffic lights) and stop signs at a junction, within a radius of a coordinate/place, across a bounding box/area, or along a route corridor. Returns explicit booleans (has_traffic_signal, has_stop_sign), junction classification (control_type: 'traffic_signals' | 'stop_sign' | 'both' | 'none'), separate counts, exact coordinates, and a shareable verification map.\n\nMODES:\n- Junction / Coordinate: pass a point in 'bbox' (e.g. '40.7580,-73.9855') with optional 'radius_meters' (defaults to 35m).\n- Bounding box / Area: pass a bbox or 'location' (without 'radius_meters') to count or list all traffic signals and stop signs inside.\n- Route corridor (by endpoints): pass 'origin' and 'destination' (plus optional 'profile': driving/walking/cycling) to route via OSRM and inspect traffic controls along the route in one call.\n- Route corridor (by geometry): pass 'route_geometry' (a GeoJSON LineString) with optional 'radius_meters' (defaults to 20m) to evaluate traffic signals and stop signs along a route in travel order.",
                 annotations: {
                     title: "Check Traffic Signals & Stop Signs",
                     readOnlyHint: true,
@@ -4670,7 +4670,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                         },
                         route_geometry: {
                             type: "object",
-                            description: "GeoJSON LineString ({ type: 'LineString', coordinates: [[lng, lat], ...] }) from calculate_route to find traffic signals and stop signs along a route corridor.",
+                            description: "GeoJSON LineString ({ type: 'LineString', coordinates: [[lng, lat], ...] }) representing a route corridor to inspect for traffic signals and stop signs.",
                             properties: {
                                 type: { type: "string" },
                                 coordinates: {

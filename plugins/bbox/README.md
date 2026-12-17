@@ -43,4 +43,5 @@ Source code and self-hosted setup documentation are available in the [bbox-mcp-s
 
 Data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright) and [Overture Maps Foundation](https://overturemaps.org/) (`CDLA-Permissive-2.0`). Elevation data via [Open-Meteo](https://open-meteo.com/en/terms) (90m Copernicus DEM, non-commercial free tier). Public upstream services have usage limits intended for interactive queries.
 
-[MIT License](./LICENSE)
+- [Privacy Policy](https://mcp.vibhorsingh.com/privacy)
+- [MIT License](./LICENSE)
