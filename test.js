@@ -303,6 +303,12 @@ test("MCP Server Test Suite", async (t) => {
     ], 1);
 
     let mockBaseUrl = "";
+    const overpassSeenQueries = [];
+    const overpassRetryState = {
+        flakyAttempts: [],
+        always504Attempts: [],
+        fallbackHits: 0
+    };
 
     const mockServer = http.createServer((req, res) => {
         const reqPath = (req.url || "").split("?")[0];
@@ -409,6 +415,7 @@ test("MCP Server Test Suite", async (t) => {
             req.on("data", chunk => { body += chunk; });
             req.on("end", () => {
                 const decoded = decodeURIComponent(body.replace(/^data=/, "").replace(/\+/g, " "));
+                overpassSeenQueries.push(decoded);
                 res.writeHead(200, { "Content-Type": "application/json" });
                 if (decoded.includes("out count;")) {
                     res.end(JSON.stringify({
@@ -502,6 +509,46 @@ test("MCP Server Test Suite", async (t) => {
                 osm3s: { timestamp_osm_base: "2026-01-01T00:00:00Z" },
                 elements: [],
                 remark: "runtime error: Query timed out in \"query\" at line 3 after 25 seconds."
+            }));
+        } else if (req.url?.startsWith("/overpass-xml-remark")) {
+            res.writeHead(200, { "Content-Type": "application/osm3s+xml; charset=utf-8" });
+            res.end('<?xml version="1.0" encoding="UTF-8"?><osm><remark>runtime error: timeout after 25 seconds</remark></osm>');
+        } else if (req.url?.startsWith("/overpass-html-429")) {
+            res.writeHead(429, { "Content-Type": "text/html; charset=utf-8" });
+            res.end('<!DOCTYPE html><html><head><title>429 Too Many Requests</title></head><body><p>Rate limit exceeded</p></body></html>');
+        } else if (req.url?.startsWith("/overpass-html-521")) {
+            res.writeHead(521, { "Content-Type": "text/html; charset=utf-8" });
+            res.end('<html><head><title>521 Web server is down</title></head><body>Origin down</body></html>');
+        } else if (req.url?.startsWith("/overpass-flaky-retry")) {
+            overpassRetryState.flakyAttempts.push(Date.now());
+            const attemptNum = overpassRetryState.flakyAttempts.length;
+            if (attemptNum === 1) {
+                res.writeHead(429, { "Content-Type": "text/html" });
+                res.end('<html><head><title>429 Too Many Requests</title></head></html>');
+            } else if (attemptNum === 2) {
+                res.writeHead(502, { "Content-Type": "text/html" });
+                res.end('<html><head><title>502 Bad Gateway</title></head></html>');
+            } else {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({
+                    version: 0.6,
+                    generator: "Overpass API 0.7.62",
+                    osm3s: { timestamp_osm_base: "2026-11-03T00:00:00Z" },
+                    elements: [{ type: "node", id: 7001, lat: 40.75, lon: -73.98, tags: { amenity: "cafe", name: "Retry Cafe" } }]
+                }));
+            }
+        } else if (req.url?.startsWith("/overpass-always-504")) {
+            overpassRetryState.always504Attempts.push(Date.now());
+            res.writeHead(504, { "Content-Type": "text/html" });
+            res.end('<html><head><title>504 Gateway Timeout</title></head></html>');
+        } else if (req.url?.startsWith("/overpass-fallback-ok")) {
+            overpassRetryState.fallbackHits++;
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({
+                version: 0.6,
+                generator: "Overpass API 0.7.62",
+                osm3s: { timestamp_osm_base: "2026-11-03T00:00:00Z" },
+                elements: [{ type: "node", id: 7002, lat: 40.75, lon: -73.98, tags: { amenity: "cafe", name: "Fallback Cafe" } }]
             }));
         } else {
             res.writeHead(404);
@@ -1732,5 +1779,242 @@ test("MCP Server Test Suite", async (t) => {
         } finally {
             await poisonTransport.close();
         }
+    });
+
+    await t.test("Overpass resilience: [out:json] header, XML/HTML error extraction, and 429/502/504 backoff retries", async () => {
+        // 1. Confirm both count_only and full-results queries start with [out:json][timeout:N]
+        overpassSeenQueries.length = 0;
+        const countRes = await client.callTool({
+            name: "search_overpass",
+            arguments: { bbox: "40.631,-73.791,40.651,-73.761", query: 'nwr["amenity"="parking"]', count_only: true, timeout_seconds: 15 }
+        });
+        assert.strictEqual(countRes.isError, undefined, countRes.content?.[0]?.text);
+        const fullRes = await client.callTool({
+            name: "search_overpass",
+            arguments: { bbox: "40.631,-73.791,40.651,-73.761", query: 'nwr["amenity"="parking"]', count_only: false, return_geometry: true, timeout_seconds: 15 }
+        });
+        assert.strictEqual(fullRes.isError, undefined, fullRes.content?.[0]?.text);
+        assert.strictEqual(overpassSeenQueries.length, 2);
+        assert.ok(overpassSeenQueries[0].startsWith("[out:json][timeout:15]"), `Count query missing header: ${overpassSeenQueries[0]}`);
+        assert.ok(overpassSeenQueries[1].startsWith("[out:json][timeout:15]"), `Full-results query missing header: ${overpassSeenQueries[1]}`);
+
+        // 2. Non-JSON XML <remark> is surfaced clearly (never "Unexpected token '<'")
+        const xmlTransport = new StdioClientTransport({
+            command: "node",
+            args: ["./dist/index.js"],
+            env: {
+                ...process.env,
+                OVERPASS_API_URL: `${mockBaseUrl}/overpass-xml-remark`,
+                OVERPASS_DISABLE_PUBLIC_FALLBACK: "1"
+            }
+        });
+        const xmlClient = new Client({ name: "test-xml", version: "1.0.0" }, { capabilities: {} });
+        await xmlClient.connect(xmlTransport);
+        try {
+            const xmlRes = await xmlClient.callTool({
+                name: "search_overpass",
+                arguments: { bbox: "40.75,-73.99,40.76,-73.98", query: 'nwr["amenity"="cafe"]' }
+            });
+            assert.strictEqual(xmlRes.isError, true);
+            const msg = xmlRes.content[0].text;
+            assert.ok(msg.includes("runtime error: timeout after 25 seconds"), `Expected XML remark text, got: ${msg}`);
+            assert.ok(!msg.includes("Unexpected token"), `Should not leak JSON.parse syntax error: ${msg}`);
+        } finally {
+            await xmlTransport.close();
+        }
+
+        // 3. HTML 429 & 521 responses extract <title> / "429 rate limited" cleanly
+        const htmlErrTransport = new StdioClientTransport({
+            command: "node",
+            args: ["./dist/index.js"],
+            env: {
+                ...process.env,
+                OVERPASS_API_URL: `${mockBaseUrl}/overpass-html-429,${mockBaseUrl}/overpass-html-521`,
+                OVERPASS_DISABLE_PUBLIC_FALLBACK: "1",
+                OVERPASS_MAX_RETRIES: "1",
+                OVERPASS_RETRY_BASE_MS: "20"
+            }
+        });
+        const htmlErrClient = new Client({ name: "test-html-err", version: "1.0.0" }, { capabilities: {} });
+        await htmlErrClient.connect(htmlErrTransport);
+        try {
+            const errRes = await htmlErrClient.callTool({
+                name: "search_overpass",
+                arguments: { bbox: "40.75,-73.99,40.76,-73.98", query: 'nwr["amenity"="cafe"]' }
+            });
+            assert.strictEqual(errRes.isError, true);
+            const msg = errRes.content[0].text;
+            assert.ok(msg.includes("429 rate limited"), `Expected 429 rate limited message, got: ${msg}`);
+            assert.ok(msg.includes("521 Web server is down"), `Expected 521 title text, got: ${msg}`);
+            assert.ok(!msg.includes("Unexpected token"), `Should not leak JSON.parse syntax error: ${msg}`);
+        } finally {
+            await htmlErrTransport.close();
+        }
+
+        // 4. Retries 429 and 502 with backoff on endpoint 1 and succeeds without touching endpoint 2
+        overpassRetryState.flakyAttempts.length = 0;
+        overpassRetryState.fallbackHits = 0;
+        const retryTransport = new StdioClientTransport({
+            command: "node",
+            args: ["./dist/index.js"],
+            env: {
+                ...process.env,
+                OVERPASS_API_URL: `${mockBaseUrl}/overpass-flaky-retry,${mockBaseUrl}/overpass-fallback-ok`,
+                OVERPASS_DISABLE_PUBLIC_FALLBACK: "1",
+                OVERPASS_MAX_RETRIES: "2",
+                OVERPASS_RETRY_BASE_MS: "30"
+            }
+        });
+        const retryClient = new Client({ name: "test-retry", version: "1.0.0" }, { capabilities: {} });
+        await retryClient.connect(retryTransport);
+        try {
+            const retryRes = await retryClient.callTool({
+                name: "search_overpass",
+                arguments: { bbox: "40.75,-73.99,40.76,-73.98", query: 'nwr["amenity"="cafe"]' }
+            });
+            assert.strictEqual(retryRes.isError, undefined, retryRes.content?.[0]?.text);
+            assert.strictEqual(retryRes.structuredContent.elements[0].name, "Retry Cafe");
+            assert.strictEqual(overpassRetryState.flakyAttempts.length, 3, "Expected 1 initial + 2 retries on flaky endpoint");
+            assert.strictEqual(overpassRetryState.fallbackHits, 0, "Should not fail over while endpoint recovers on retry");
+            assert.ok(
+                overpassRetryState.flakyAttempts[2] - overpassRetryState.flakyAttempts[0] >= 75,
+                "Expected exponential backoff delay across retries"
+            );
+        } finally {
+            await retryTransport.close();
+        }
+
+        // 5. Exhausts 504 retries on endpoint 1 before failing over to endpoint 2
+        overpassRetryState.always504Attempts.length = 0;
+        overpassRetryState.fallbackHits = 0;
+        const failoverTransport = new StdioClientTransport({
+            command: "node",
+            args: ["./dist/index.js"],
+            env: {
+                ...process.env,
+                OVERPASS_API_URL: `${mockBaseUrl}/overpass-always-504,${mockBaseUrl}/overpass-fallback-ok`,
+                OVERPASS_DISABLE_PUBLIC_FALLBACK: "1",
+                OVERPASS_MAX_RETRIES: "2",
+                OVERPASS_RETRY_BASE_MS: "25"
+            }
+        });
+        const failoverClient = new Client({ name: "test-failover", version: "1.0.0" }, { capabilities: {} });
+        await failoverClient.connect(failoverTransport);
+        try {
+            const failoverRes = await failoverClient.callTool({
+                name: "search_overpass",
+                arguments: { bbox: "40.75,-73.99,40.76,-73.98", query: 'nwr["amenity"="cafe"]' }
+            });
+            assert.strictEqual(failoverRes.isError, undefined, failoverRes.content?.[0]?.text);
+            assert.strictEqual(failoverRes.structuredContent.elements[0].name, "Fallback Cafe");
+            assert.strictEqual(overpassRetryState.always504Attempts.length, 3, "Expected 3 attempts on 504 endpoint before failover");
+            assert.strictEqual(overpassRetryState.fallbackHits, 1, "Expected 1 hit on fallback endpoint after retries exhausted");
+        } finally {
+            await failoverTransport.close();
+        }
+    });
+
+    await t.test("Regional Overpass router: maps measured cities accurately and returns null on straddling/ambiguous areas", async () => {
+        const prevDisable = process.env.BBOX_DISABLE_STDIO;
+        process.env.BBOX_DISABLE_STDIO = "1";
+        let pickRegionalOverpassEndpoint;
+        try {
+            ({ pickRegionalOverpassEndpoint } = await import("./dist/index.js"));
+        } finally {
+            if (prevDisable === undefined) delete process.env.BBOX_DISABLE_STDIO;
+            else process.env.BBOX_DISABLE_STDIO = prevDisable;
+        }
+
+        const URLS = {
+            NA: "https://ovp.dresel.systems/api-na/interpreter",
+            CA: "https://ovp.dresel.systems/api-ca/interpreter",
+            SA: "https://ovp.dresel.systems/api-sa/interpreter",
+            EU: "https://ovp.dresel.systems/api/interpreter",
+            AS: "https://ovp.dresel.systems/api-as/interpreter",
+            AF: "https://ovp.dresel.systems/api-af/interpreter",
+            OC: "https://ovp.dresel.systems/api-oc/interpreter",
+        };
+
+        const boxFor = (lat, lng, d = 0.01) => ({ lat1: lat - d, lng1: lng - d, lat2: lat + d, lng2: lng + d });
+
+        // Measured cities across all 7 regional mirrors
+        const expectedMatches = [
+            ["Chicago", 41.878, -87.630, URLS.NA],
+            ["New York", 40.758, -73.985, URLS.NA],
+            ["Anchorage", 61.217, -149.900, URLS.NA],
+            ["Honolulu", 21.307, -157.858, URLS.NA],
+            ["Miami", 25.762, -80.192, URLS.NA],
+            ["Mexico City", 19.433, -99.133, URLS.NA],
+            ["Monterrey", 25.686, -100.316, URLS.NA],
+            ["Tijuana", 32.515, -117.038, URLS.NA],
+            ["St Johns NL", 47.561, -52.713, URLS.NA],
+            ["Havana", 23.133, -82.383, URLS.CA],
+            ["San Juan PR", 18.466, -66.105, URLS.CA],
+            ["San Jose CR", 9.928, -84.091, URLS.CA],
+            ["Guatemala City", 14.634, -90.507, URLS.CA],
+            ["Panama City", 8.983, -79.517, URLS.CA],
+            ["Bogota", 4.711, -74.072, URLS.SA],
+            ["Sao Paulo", -23.551, -46.633, URLS.SA],
+            ["Buenos Aires", -34.603, -58.382, URLS.SA],
+            ["Santiago", -33.449, -70.669, URLS.SA],
+            ["Ushuaia", -54.801, -68.303, URLS.SA],
+            ["Stanley FK", -51.693, -57.857, URLS.SA],
+            ["Paris", 48.857, 2.349, URLS.EU],
+            ["Gibraltar", 36.140, -5.353, URLS.EU],
+            ["Reykjavik", 64.147, -21.942, URLS.EU],
+            ["Istanbul", 41.008, 28.978, URLS.EU],
+            ["Ankara", 39.933, 32.860, URLS.EU],
+            ["Moscow", 55.756, 37.617, URLS.EU],
+            ["Murmansk", 68.970, 33.075, URLS.EU],
+            ["Tokyo", 35.680, 139.769, URLS.AS],
+            ["Seoul", 37.566, 126.978, URLS.AS],
+            ["Taipei", 25.033, 121.565, URLS.AS],
+            ["Bangkok", 13.756, 100.502, URLS.AS],
+            ["Hanoi", 21.028, 105.854, URLS.AS],
+            ["Manila", 14.599, 120.984, URLS.AS],
+            ["Singapore", 1.352, 103.820, URLS.AS],
+            ["Kuala Lumpur", 3.139, 101.687, URLS.AS],
+            ["Jakarta", -6.209, 106.846, URLS.AS],
+            ["Delhi", 28.614, 77.209, URLS.AS],
+            ["Karachi", 24.861, 67.010, URLS.AS],
+            ["Tashkent", 41.299, 69.240, URLS.AS],
+            ["Almaty", 43.238, 76.945, URLS.AS],
+            ["Ulaanbaatar", 47.919, 106.917, URLS.AS],
+            ["Yekaterinburg", 56.838, 60.597, URLS.AS],
+            ["Novosibirsk", 55.030, 82.920, URLS.AS],
+            ["Vladivostok", 43.115, 131.885, URLS.AS],
+            ["Dubai", 25.205, 55.270, URLS.AS],
+            ["Tel Aviv", 32.085, 34.782, URLS.AS],
+            ["Cape Town", -33.925, 18.424, URLS.AF],
+            ["Johannesburg", -26.204, 28.047, URLS.AF],
+            ["Nairobi", -1.286, 36.822, URLS.AF],
+            ["Lagos", 6.455, 3.384, URLS.AF],
+            ["Addis Ababa", 9.030, 38.740, URLS.AF],
+            ["Khartoum", 15.500, 32.560, URLS.AF],
+            ["Cairo", 30.044, 31.236, URLS.AF],
+            ["Casablanca", 33.573, -7.589, URLS.AF],
+            ["Algiers", 36.753, 3.059, URLS.AF],
+            ["Tunis", 36.806, 10.181, URLS.AF],
+            ["Tripoli LY", 32.887, 13.191, URLS.AF],
+            ["Antananarivo", -18.879, 47.508, URLS.AF],
+            ["Sydney", -33.868, 151.209, URLS.OC],
+            ["Perth", -31.950, 115.860, URLS.OC],
+            ["Auckland", -36.848, 174.763, URLS.OC],
+            ["Port Moresby", -9.443, 147.180, URLS.OC],
+            ["Suva Fiji", -18.141, 178.442, URLS.OC],
+        ];
+
+        for (const [city, lat, lng, expected] of expectedMatches) {
+            const actual = pickRegionalOverpassEndpoint(boxFor(lat, lng));
+            assert.strictEqual(actual, expected, `Expected ${city} (${lat}, ${lng}) -> ${expected}, got ${actual}`);
+        }
+
+        // Border/overlapping areas intentionally return null (avoid false-empty results)
+        assert.strictEqual(pickRegionalOverpassEndpoint(boxFor(41.715, 44.827)), null, "Tbilisi (EU+AS overlap) should return null");
+        assert.strictEqual(pickRegionalOverpassEndpoint({ lat1: 35.0, lng1: -6.0, lat2: 37.0, lng2: -5.0 }), null, "Strait of Gibraltar straddling EU/AF should return null");
+        assert.strictEqual(pickRegionalOverpassEndpoint({ lat1: 22.0, lng1: -83.0, lat2: 26.5, lng2: -79.5 }), null, "Florida Straits straddling NA/CA should return null");
+        assert.strictEqual(pickRegionalOverpassEndpoint({ lat1: -15.0, lng1: 115.0, lat2: -5.0, lng2: 125.0 }), null, "Timor Sea straddling AS/OC should return null");
+        assert.strictEqual(pickRegionalOverpassEndpoint(undefined), null);
+        assert.strictEqual(pickRegionalOverpassEndpoint({ lat1: NaN, lng1: 0, lat2: 1, lng2: 1 }), null);
     });
 });

@@ -2342,7 +2342,7 @@ interface OverpassExecutionResult {
     remarkWarning?: string;
 }
 
-async function executeOverpassQuery(overpassQuery: string, timeoutSec: number): Promise<OverpassExecutionResult> {
+async function executeOverpassQuery(overpassQuery: string, timeoutSec: number, coverage?: BBox): Promise<OverpassExecutionResult> {
     const cached = OVERPASS_CACHE.get(overpassQuery);
     if (cached && (Date.now() - cached.timestamp < OVERPASS_CACHE_TTL_MS)) {
         log('info', 'Overpass cache hit');
@@ -2355,12 +2355,13 @@ async function executeOverpassQuery(overpassQuery: string, timeoutSec: number): 
                 data_timestamp: osmTimestamp,
                 cached: true,
                 cache_age_ms: Date.now() - cached.timestamp
-            }
+            },
+            remarkWarning: regionalMirrorNote(cached.endpoint, cached.data)
         };
     }
 
     if (IS_WORKERS_RUNTIME) {
-        return executeOverpassQueryUncached(overpassQuery, timeoutSec);
+        return executeOverpassQueryUncached(overpassQuery, timeoutSec, coverage);
     }
 
     const existingInflight = OVERPASS_INFLIGHT.get(overpassQuery);
@@ -2369,134 +2370,420 @@ async function executeOverpassQuery(overpassQuery: string, timeoutSec: number): 
         return existingInflight;
     }
 
-    const promise = executeOverpassQueryUncached(overpassQuery, timeoutSec).finally(() => {
+    const promise = executeOverpassQueryUncached(overpassQuery, timeoutSec, coverage).finally(() => {
         OVERPASS_INFLIGHT.delete(overpassQuery);
     });
     OVERPASS_INFLIGHT.set(overpassQuery, promise);
     return promise;
 }
 
-async function executeOverpassQueryUncached(overpassQuery: string, timeoutSec: number): Promise<OverpassExecutionResult> {
+// ---------------------------------------------------------------------------
+// Regional Overpass mirrors (last-resort fallback)
+// ---------------------------------------------------------------------------
+
+type CoverageBox = [south: number, west: number, north: number, east: number];
+
+/**
+ * ovp.dresel.systems runs one Overpass instance per region. Each holds ONLY its own
+ * region's data: a query for another region still returns HTTP 200 with zero
+ * elements, so a mirror may only be used when the whole query area is inside the
+ * boxes below. Boxes are deliberately coarse and conservative; borders, islands and
+ * overlapping areas (e.g. the Caucasus) are left out and get no regional fallback.
+ * Checked against ~70 cities in test.js.
+ */
+const REGIONAL_OVERPASS_MIRRORS: Array<{ url: string; boxes: CoverageBox[] }> = [
+    { url: "https://ovp.dresel.systems/api-na/interpreter", boxes: [
+        [27, -168, 72, -52],        // USA (north of ~Tampa), Canada, Alaska
+        [25.1, -82.5, 27, -79.9],   // South Florida (Miami; well north of Havana, west of Nassau)
+        [15.5, -118, 27, -93],      // Mexico (mainland)
+        [18.8, -160.5, 22.3, -154.7], // Hawaii
+    ] },
+    { url: "https://ovp.dresel.systems/api-ca/interpreter", boxes: [
+        [17.5, -85, 23.3, -65],     // Cuba, Jamaica, Hispaniola, Puerto Rico
+        [7, -92, 15.5, -77.6],      // Guatemala to Panama
+    ] },
+    { url: "https://ovp.dresel.systems/api-sa/interpreter", boxes: [
+        [-55.8, -81, 6.8, -34.5],   // South America, Falklands
+    ] },
+    { url: "https://ovp.dresel.systems/api/interpreter", boxes: [
+        [38, -10.6, 71, 28],        // Western, central and northern Europe
+        [36, -10.6, 44, -1],        // Iberia
+        [44, 28, 70, 42],           // Eastern Europe, western Russia
+        [36.1, 26, 42.1, 35.5],     // Turkey (west and central)
+        [63.2, -24.8, 66.7, -13.2], // Iceland
+    ] },
+    { url: "https://ovp.dresel.systems/api-as/interpreter", boxes: [
+        [8, 60, 45.5, 143],         // South, central and east Asia
+        [-10.3, 95, 8, 129],        // Maritime Southeast Asia (strictly north of Australia)
+        [45.5, 60, 72, 180],        // Siberia, Mongolia
+        [23, 36, 36.5, 60],         // Middle East
+        [29.6, 34.35, 33.3, 36],    // Israel and Palestine
+    ] },
+    { url: "https://ovp.dresel.systems/api-af/interpreter", boxes: [
+        [-35, -18, 12, 51.5],       // Sub-Saharan Africa, Madagascar
+        [12, -18, 20, 39],          // Sahel & Sudan
+        [20, -13, 35.4, 32.2],      // North Africa
+        [35.4, -1.5, 37.0, 11.5],   // Northern Algeria and Tunisia
+        [22, 32.2, 28, 34.9],       // Egypt east of the Nile
+    ] },
+    { url: "https://ovp.dresel.systems/api-oc/interpreter", boxes: [
+        [-44, 112, -11.6, 127],     // Western Australia
+        [-44, 127, -10.5, 154],     // Australia
+        [-47.5, 166, -34, 178.6],   // New Zealand
+        [-11, 141.3, -1, 156],      // Papua New Guinea
+        [-21, 176.5, -12, 180],     // Fiji
+    ] },
+];
+
+function inAnyBox(boxes: CoverageBox[], lat: number, lng: number): boolean {
+    return boxes.some(([s, w, n, e]) => lat >= s && lat <= n && lng >= w && lng <= e);
+}
+
+/**
+ * Returns the regional mirror whose coverage contains the entire query area
+ * (all four corners and the centre), or null when no single mirror clearly does.
+ */
+export function pickRegionalOverpassEndpoint(area: BBox | undefined): string | null {
+    if (!area) return null;
+    const south = Math.min(area.lat1, area.lat2);
+    const north = Math.max(area.lat1, area.lat2);
+    const west = Math.min(area.lng1, area.lng2);
+    const east = Math.max(area.lng1, area.lng2);
+    if (![south, north, west, east].every(Number.isFinite)) return null;
+    const probes: Array<[number, number]> = [
+        [south, west], [south, east], [north, west], [north, east],
+        [(south + north) / 2, (west + east) / 2],
+    ];
+    for (const mirror of REGIONAL_OVERPASS_MIRRORS) {
+        if (probes.every(([lat, lng]) => inAnyBox(mirror.boxes, lat, lng))) {
+            return mirror.url;
+        }
+    }
+    return null;
+}
+
+/** Approximate bounding box of a circle, used to place around-radius queries on the map. */
+function bboxAroundPoint(lat: number, lng: number, radiusMeters: number): BBox {
+    const dLat = radiusMeters / 111320;
+    const dLng = radiusMeters / (111320 * Math.max(Math.cos(lat * Math.PI / 180), 0.01));
+    return { lat1: lat - dLat, lng1: lng - dLng, lat2: lat + dLat, lng2: lng + dLng };
+}
+
+function isEmptyOverpassResult(data: any): boolean {
+    const elements: any[] = Array.isArray(data?.elements) ? data.elements : [];
+    if (elements.length === 0) return true;
+    return elements.length === 1 && elements[0]?.type === "count" && String(elements[0]?.tags?.total) === "0";
+}
+
+/**
+ * Safety net for regional mirrors: an empty answer from one may mean "outside its
+ * coverage" rather than "nothing here", so say so instead of presenting it as fact.
+ */
+function regionalMirrorNote(endpoint: string, data: any): string | undefined {
+    if (!REGIONAL_OVERPASS_MIRRORS.some(m => m.url === endpoint) || !isEmptyOverpassResult(data)) {
+        return undefined;
+    }
+    return `Answered by regional mirror ${endpoint} with no features; the area may be outside that mirror's coverage rather than empty.`;
+}
+
+const RETRYABLE_OVERPASS_STATUSES = new Set([429, 502, 504]);
+
+function decodeBasicMarkupEntities(text: string): string {
+    return text
+        .replace(/&amp;/gi, "&")
+        .replace(/&lt;/gi, "<")
+        .replace(/&gt;/gi, ">")
+        .replace(/&quot;/gi, '"')
+        .replace(/&#39;|&apos;/gi, "'")
+        .replace(/&nbsp;/gi, " ");
+}
+
+function cleanMarkupFragment(raw: string): string {
+    const withoutTags = raw.replace(/<[^>]+>/g, " ");
+    const decoded = decodeBasicMarkupEntities(withoutTags).replace(/\s+/g, " ").trim();
+    return sanitizeExternalText(decoded, 240);
+}
+
+/**
+ * Extracts a human-readable error detail from a non-JSON Overpass response
+ * (XML `<remark>`, HTML `<title>`/`<p>`, or plain-text gateway message).
+ */
+function extractOverpassErrorDetail(bodyText: string): string | null {
+    if (!bodyText) return null;
+    const sample = bodyText.slice(0, 16384);
+
+    // 1. Overpass XML <remark> (e.g. "runtime error: Query timed out...")
+    const remarkMatch = sample.match(/<remark\b[^>]*>([\s\S]*?)<\/remark>/i);
+    if (remarkMatch) {
+        const cleaned = cleanMarkupFragment(remarkMatch[1]);
+        if (cleaned) return cleaned;
+    }
+
+    // 2. HTML/XHTML <title>, optionally enriched with an informative <p> body when title is generic
+    const titleMatch = sample.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+    const title = titleMatch ? cleanMarkupFragment(titleMatch[1]) : "";
+    const isGenericTitle = !title || /^(overpass api|osm3s response|error|notice)$/i.test(title);
+
+    if (isGenericTitle) {
+        const paraMatches = sample.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi);
+        for (const m of paraMatches) {
+            const para = cleanMarkupFragment(m[1]);
+            if (para && /runtime error|timed out|timeout|rate limit|too many requests|capacity|busy|overload|error|quota|refused|denied|white-?listed/i.test(para)) {
+                return title && !para.toLowerCase().includes(title.toLowerCase())
+                    ? `${title}: ${para}`
+                    : para;
+            }
+        }
+    }
+    if (title) return title;
+
+    // 3. Plain-text error body (e.g. gateway 502/429 markdown or plain message)
+    const trimmed = sample.trim();
+    if (trimmed && !trimmed.startsWith("<")) {
+        const firstMeaningful = trimmed
+            .split(/\r?\n/)
+            .map(line => line.replace(/^#+\s*/, "").trim())
+            .filter(Boolean)
+            .slice(0, 2)
+            .join(" — ");
+        const cleaned = sanitizeExternalText(firstMeaningful, 240);
+        if (cleaned) return cleaned;
+    }
+
+    return null;
+}
+
+function isJsonContentType(contentType: string | null): boolean {
+    return /\bapplication\/(?:[\w.+-]+\+)?json\b/i.test(contentType || "");
+}
+
+function formatOverpassHttpError(status: number, statusText: string, bodyText: string): string {
+    const detail = extractOverpassErrorDetail(bodyText);
+    if (status === 429) {
+        return detail && !/^429\b/.test(detail)
+            ? `429 rate limited (${detail})`
+            : (detail ? `429 rate limited — ${detail}` : "429 rate limited");
+    }
+    if (detail) {
+        return `HTTP ${status} (${detail})`;
+    }
+    return `HTTP ${status}${statusText ? ` ${statusText}` : ""}`;
+}
+
+function parseRetryAfterMs(headerValue: string | null, minMs: number, maxMs: number): number | null {
+    if (!headerValue) return null;
+    const trimmed = headerValue.trim();
+    if (/^\d+$/.test(trimmed)) {
+        const sec = parseInt(trimmed, 10);
+        if (Number.isFinite(sec) && sec >= 0) {
+            return Math.min(Math.max(sec * 1000, minMs), maxMs);
+        }
+    }
+    const parsedDate = Date.parse(trimmed);
+    if (Number.isFinite(parsedDate)) {
+        const delta = parsedDate - Date.now();
+        if (delta > 0) {
+            return Math.min(Math.max(delta, minMs), maxMs);
+        }
+    }
+    return null;
+}
+
+function parseNonNegativeIntEnv(envName: string, defaultValue: number, maxValue: number): number {
+    const raw = getEnv(envName);
+    if (raw === undefined || raw === "") return defaultValue;
+    const v = parseInt(raw, 10);
+    if (!Number.isFinite(v) || v < 0) return defaultValue;
+    return Math.min(v, maxValue);
+}
+
+async function executeOverpassQueryUncached(overpassQuery: string, timeoutSec: number, coverage?: BBox): Promise<OverpassExecutionResult> {
     // Distinct independent operators:
     // 1. overpass-api.de (FOSSGIS / main German instance)
-    // 2. overpass.private.coffee (Private.coffee — successor to Kumi Systems)
-    // 3. overpass.openstreetmap.fr (OSM France instance)
+    // 2. overpass.private.coffee (Private.coffee)
+    // 3. overpass.kumi.systems (Kumi Systems)
     const defaultEndpoints = [
         "https://overpass-api.de/api/interpreter",
         "https://overpass.private.coffee/api/interpreter",
-        "https://overpass.openstreetmap.fr/api/interpreter"
+        "https://overpass.kumi.systems/api/interpreter"
     ];
     const customEndpoints = process.env.OVERPASS_API_URL
         ? process.env.OVERPASS_API_URL.split(",").map(s => s.trim()).filter(Boolean)
         : [];
-    const baseEndpoints = process.env.OVERPASS_DISABLE_PUBLIC_FALLBACK === "1" && customEndpoints.length > 0
+    const usingOnlyCustomEndpoints = process.env.OVERPASS_DISABLE_PUBLIC_FALLBACK === "1" && customEndpoints.length > 0;
+    const baseEndpoints = usingOnlyCustomEndpoints
         ? customEndpoints
         : [...customEndpoints, ...defaultEndpoints];
-    const endpoints = preferredOverpassEndpoint
-        ? [preferredOverpassEndpoint, ...baseEndpoints.filter(e => e !== preferredOverpassEndpoint)]
+    const sticky = preferredOverpassEndpoint && baseEndpoints.includes(preferredOverpassEndpoint)
+        ? preferredOverpassEndpoint
+        : undefined;
+    const globalEndpoints = sticky
+        ? [sticky, ...baseEndpoints.filter(e => e !== sticky)]
         : baseEndpoints;
+    // Regional mirror for the query's area is tried last, never preferred for later queries.
+    const regionalEndpoint = usingOnlyCustomEndpoints ? null : pickRegionalOverpassEndpoint(coverage);
+    const endpoints = regionalEndpoint && !globalEndpoints.includes(regionalEndpoint)
+        ? [...globalEndpoints, regionalEndpoint]
+        : globalEndpoints;
 
     const params = new URLSearchParams();
     params.append('data', overpassQuery);
     const bodyStr = params.toString();
 
-    const clientTimeoutMs = endpoints.length > 1
-        ? Math.min((timeoutSec + 5) * 1000, 18000)
+    const maxRetries = parseNonNegativeIntEnv("OVERPASS_MAX_RETRIES", 2, 4);
+    const retryBaseMs = Math.max(10, parsePositiveIntEnv("OVERPASS_RETRY_BASE_MS", 400));
+    const perAttemptTimeoutMs = endpoints.length > 1
+        ? Math.min((timeoutSec + 5) * 1000, 15000)
         : (timeoutSec + 5) * 1000;
-
-    // Adaptive hedging: start endpoint[0] immediately; start each subsequent endpoint
-    // either after 1200ms OR immediately if the previous endpoint fails early (e.g. HTTP 502/504).
-    const controllers: AbortController[] = [];
-    const timers: ReturnType<typeof setTimeout>[] = [];
-    const startCallbacks: Array<() => void> = [];
-    let settled = false;
-
-    const queryEndpoint = (endpoint: string, idx: number): Promise<{ data: any; endpoint: string }> =>
-        new Promise((resolve, reject) => {
-            let started = false;
-            const startRequest = async () => {
-                if (started) return;
-                started = true;
-                if (settled) {
-                    reject(new Error("Cancelled"));
-                    return;
-                }
-                const controller = new AbortController();
-                controllers.push(controller);
-                const timeout = setTimeout(() => controller.abort(), clientTimeoutMs);
-                try {
-                    log('info', `Executing Overpass query at ${endpoint}`);
-                    const response = await fetch(endpoint, {
-                        method: "POST",
-                        body: bodyStr,
-                        headers: {
-                            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-                            'Accept': 'application/json',
-                            'User-Agent': APP_USER_AGENT
-                        },
-                        signal: controller.signal
-                    });
-                    if (!response.ok) {
-                        throw new Error(`Overpass API returned status: ${response.status} ${response.statusText}`);
-                    }
-                    const candidate = await response.json();
-                    // Detect Overpass runtime errors (e.g. query timeout, out of memory) returned inside HTTP 200 JSON
-                    if (typeof candidate?.remark === 'string' && /runtime error|timed out|out of memory|error/i.test(candidate.remark)) {
-                        throw new Error(`Overpass runtime error: ${candidate.remark}`);
-                    }
-                    if (!candidate || !Array.isArray(candidate.elements)) {
-                        throw new Error(`Overpass response missing 'elements' array`);
-                    }
-                    resolve({ data: candidate, endpoint });
-                } catch (err: any) {
-                    if (!settled) {
-                        log('warn', `Overpass API failed at ${endpoint}`, { error: err.message });
-                        // Immediately wake the next endpoint in line if it hasn't started yet
-                        if (startCallbacks[idx + 1]) {
-                            startCallbacks[idx + 1]();
-                        }
-                    }
-                    reject(err);
-                } finally {
-                    clearTimeout(timeout);
-                }
-            };
-
-            startCallbacks[idx] = startRequest;
-            if (idx === 0) {
-                startRequest();
-            } else {
-                const t = setTimeout(startRequest, idx * 1200);
-                timers.push(t);
-            }
-        });
+    const totalBudgetMs = Math.max((timeoutSec + 10) * 1000, 25000);
+    const deadline = Date.now() + totalBudgetMs;
 
     let data: any = null;
     let usedEndpoint = endpoints[0];
+    const endpointFailures: Array<{ endpoint: string; message: string; isAbort: boolean }> = [];
 
-    try {
-        const winner = await Promise.any(
-            endpoints.map((ep, idx) => queryEndpoint(ep, idx))
-        );
-        settled = true;
-        data = winner.data;
-        usedEndpoint = winner.endpoint;
-        preferredOverpassEndpoint = usedEndpoint;
-    } catch (aggErr: any) {
-        settled = true;
-        const errors: Error[] = Array.isArray(aggErr?.errors) ? aggErr.errors : [aggErr];
-        const nonAbort = errors.find(e => e && e.name !== 'AbortError' && e.message !== 'Cancelled');
-        if (!nonAbort && errors.some(e => e?.name === 'AbortError')) {
-            throw new Error(`Overpass API request timed out on all endpoints after ${clientTimeoutMs / 1000}s. The query or area may be too large.`);
+    for (const endpoint of endpoints) {
+        let lastErrMessage = "Unknown Overpass error";
+        let lastWasAbort = false;
+
+        for (let attempt = 0; attempt <= maxRetries; attempt++) {
+            const remainingMs = deadline - Date.now();
+            if (remainingMs <= 250) {
+                lastErrMessage = `timed out after ${Math.round(totalBudgetMs / 1000)}s`;
+                lastWasAbort = true;
+                break;
+            }
+
+            const attemptTimeoutMs = Math.min(perAttemptTimeoutMs, remainingMs);
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), attemptTimeoutMs);
+
+            try {
+                log('info', `Executing Overpass query at ${endpoint}`, attempt > 0 ? { attempt: attempt + 1 } : undefined);
+                const response = await fetch(endpoint, {
+                    method: "POST",
+                    body: bodyStr,
+                    headers: {
+                        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                        'Accept': 'application/json',
+                        'User-Agent': APP_USER_AGENT
+                    },
+                    signal: controller.signal
+                });
+
+                const contentType = response.headers.get("content-type");
+                const rawText = await response.text();
+
+                if (!response.ok) {
+                    const httpErr = formatOverpassHttpError(response.status, response.statusText, rawText);
+                    lastErrMessage = httpErr;
+                    lastWasAbort = false;
+
+                    if (RETRYABLE_OVERPASS_STATUSES.has(response.status) && attempt < maxRetries) {
+                        const retryAfterMs = response.status === 429
+                            ? parseRetryAfterMs(response.headers.get("retry-after"), retryBaseMs, 3000)
+                            : null;
+                        const expBackoff = retryBaseMs * (2 ** attempt);
+                        const jitter = Math.floor(Math.random() * retryBaseMs);
+                        const maxWait = Math.max(0, deadline - Date.now() - 500);
+                        const delayMs = Math.min(retryAfterMs ?? (expBackoff + jitter), 3500, maxWait);
+                        if (delayMs > 0) {
+                            log('warn', `Overpass transient ${httpErr} at ${endpoint}; retrying after ${delayMs}ms`, {
+                                attempt: attempt + 1,
+                                maxRetries,
+                                status: response.status,
+                                delayMs
+                            });
+                            await new Promise(resolve => setTimeout(resolve, delayMs));
+                            continue;
+                        }
+                    }
+
+                    log('warn', `Overpass API failed at ${endpoint}`, { status: response.status, error: httpErr });
+                    break;
+                }
+
+                const trimmed = rawText.trimStart();
+                if (!isJsonContentType(contentType) || trimmed.startsWith("<")) {
+                    const detail = extractOverpassErrorDetail(rawText);
+                    if (detail && /runtime error|timed out|out of memory/i.test(detail)) {
+                        lastErrMessage = `Overpass runtime error: ${detail}`;
+                    } else {
+                        const ctLabel = (contentType || "unknown").split(";")[0].trim();
+                        lastErrMessage = detail
+                            ? `non-JSON response (${ctLabel}): ${detail}`
+                            : `non-JSON response (${ctLabel})`;
+                    }
+                    lastWasAbort = false;
+                    log('warn', `Overpass returned non-JSON at ${endpoint}`, { contentType, error: lastErrMessage });
+                    break;
+                }
+
+                let candidate: any;
+                try {
+                    candidate = JSON.parse(rawText);
+                } catch {
+                    const detail = extractOverpassErrorDetail(rawText);
+                    lastErrMessage = detail
+                        ? `invalid JSON response (${detail})`
+                        : `invalid JSON response`;
+                    lastWasAbort = false;
+                    log('warn', `Overpass JSON parse failed at ${endpoint}`, { error: lastErrMessage });
+                    break;
+                }
+
+                // Detect Overpass runtime errors (e.g. query timeout, out of memory) returned inside HTTP 200 JSON
+                if (typeof candidate?.remark === 'string' && /runtime error|timed out|out of memory|error/i.test(candidate.remark)) {
+                    lastErrMessage = `Overpass runtime error: ${sanitizeExternalText(candidate.remark, 240)}`;
+                    lastWasAbort = false;
+                    log('warn', `Overpass runtime error at ${endpoint}`, { error: lastErrMessage });
+                    break;
+                }
+
+                if (!candidate || !Array.isArray(candidate.elements)) {
+                    lastErrMessage = `Overpass response missing 'elements' array`;
+                    lastWasAbort = false;
+                    log('warn', `Overpass malformed JSON at ${endpoint}`, { error: lastErrMessage });
+                    break;
+                }
+
+                data = candidate;
+                usedEndpoint = endpoint;
+                if (endpoint !== regionalEndpoint) {
+                    preferredOverpassEndpoint = usedEndpoint;
+                }
+                break;
+            } catch (err: any) {
+                lastWasAbort = err?.name === 'AbortError';
+                lastErrMessage = lastWasAbort
+                    ? `request timed out after ${Math.round(attemptTimeoutMs / 1000)}s`
+                    : (err?.message || "Unknown network error");
+                log('warn', `Overpass API failed at ${endpoint}`, { error: lastErrMessage });
+                break;
+            } finally {
+                clearTimeout(timeout);
+            }
         }
-        const errMsg = (nonAbort || errors[0])?.message || "Unknown Overpass error";
-        throw new Error(`Overpass query failed on all endpoints: ${errMsg}`);
-    } finally {
-        settled = true;
-        for (const t of timers) clearTimeout(t);
-        for (const c of controllers) {
-            try { c.abort(); } catch { /* ignore */ }
+
+        if (data) break;
+        endpointFailures.push({ endpoint, message: lastErrMessage, isAbort: lastWasAbort });
+    }
+
+    if (!data) {
+        if (endpointFailures.length > 0 && endpointFailures.every(f => f.isAbort)) {
+            throw new Error(`Overpass API request timed out on all endpoints after ${Math.round(perAttemptTimeoutMs / 1000)}s. The query or area may be too large.`);
         }
+        if (endpointFailures.length === 1) {
+            throw new Error(`Overpass query failed on all endpoints: ${endpointFailures[0].message}`);
+        }
+        const summary = endpointFailures
+            .map(f => {
+                let host = f.endpoint;
+                try { host = new URL(f.endpoint).host; } catch { /* ignore */ }
+                return `${host}: ${f.message}`;
+            })
+            .join("; ");
+        throw new Error(`Overpass query failed on all endpoints: ${summary || "Unknown Overpass error"}`);
     }
 
     const now = Date.now();
@@ -2516,7 +2803,10 @@ async function executeOverpassQueryUncached(overpassQuery: string, timeoutSec: n
             cached: false,
             cache_age_ms: 0
         },
-        remarkWarning: typeof data.remark === 'string' ? sanitizeExternalText(data.remark, 300) : undefined
+        remarkWarning: [
+            typeof data.remark === 'string' ? sanitizeExternalText(data.remark, 300) : undefined,
+            regionalMirrorNote(usedEndpoint, data)
+        ].filter(Boolean).join(' ') || undefined
     };
 }
 
@@ -5327,7 +5617,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
             log('info', `search_overpass starting`, { query: queryRaw, mode: useCircle ? 'circle' : (usedAreaId ? 'area' : 'bbox'), radius_meters: radiusMeters, count_only: countOnly, timeoutSec });
 
-            const { data, provenance, remarkWarning } = await executeOverpassQuery(overpassQuery, timeoutSec);
+            const coverage = useCircle ? bboxAroundPoint(refPoint.lat, refPoint.lng, Number(radiusMeters)) : bboxObj;
+            const { data, provenance, remarkWarning } = await executeOverpassQuery(overpassQuery, timeoutSec, coverage);
             if (remarkWarning) {
                 warnings.push(`Overpass remark: ${remarkWarning}`);
             }
@@ -5640,7 +5931,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
             let execResult: OverpassExecutionResult;
             try {
-                execResult = await executeOverpassQuery(overpassQuery, timeoutSec);
+                execResult = await executeOverpassQuery(
+                    overpassQuery,
+                    timeoutSec,
+                    useCircle ? bboxAroundPoint(centerPt.lat, centerPt.lng, Number(radiusMeters)) : bboxObj
+                );
             } catch (err: any) {
                 return { content: [{ type: "text", text: `Error: Overpass query failed: ${err.message}` }], isError: true };
             }
@@ -6861,7 +7156,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
             log('info', `check_traffic_controls starting`, { searchMode, countOnly, includeCrossings, radius_meters: effectiveRadius, timeoutSec });
 
-            const { data, provenance, remarkWarning } = await executeOverpassQuery(overpassQuery, timeoutSec);
+            const coverage = searchMode === 'circle' && effectiveRadius !== undefined
+                ? bboxAroundPoint(refPoint.lat, refPoint.lng, effectiveRadius)
+                : bboxObj;
+            const { data, provenance, remarkWarning } = await executeOverpassQuery(overpassQuery, timeoutSec, coverage);
             if (remarkWarning) {
                 warnings.push(`Overpass remark: ${remarkWarning}`);
             }
